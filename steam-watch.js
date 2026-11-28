@@ -65,6 +65,23 @@ function generateSessionId() {
 
 const FOLLOWER_BACKOFF_DELAYS = [15000, 30000, 60000];
 
+async function retryFollowers(appid, attempt, proxies, reason) {
+	if (proxies.length > 0 && attempt < proxies.length) {
+		// rotate to next proxy immediately, no wait needed
+		console.warn(`[followers][${appid}] ${reason}, rotating proxy (attempt ${attempt + 1})`);
+		return fetchSteamFollowers(appid, attempt + 1);
+	}
+	// no proxy available (or exhausted) — progressive backoff
+	const delay = FOLLOWER_BACKOFF_DELAYS[attempt - proxies.length] ?? null;
+	if (delay == null) {
+		console.error(`[followers][${appid}] ${reason}, giving up`);
+		return null;
+	}
+	console.warn(`[followers][${appid}] ${reason}, waiting ${delay / 1000}s (attempt ${attempt + 1})`);
+	await new Promise(r => setTimeout(r, delay));
+	return fetchSteamFollowers(appid, attempt + 1);
+}
+
 async function fetchSteamFollowers(appid, attempt = 0) {
 	const sessionid = generateSessionId();
 	const url = `https://steamcommunity.com/search/SearchCommunityAjax?text=${appid}&filter=groups&sessionid=${sessionid}&steamid_user=false`;
@@ -76,40 +93,32 @@ async function fetchSteamFollowers(appid, attempt = 0) {
 
 	const proxies = await getHttpProxies({ webshareApiKey: WEBSHARE_API_KEY });
 	let res;
-	if (attempt > 0 && proxies.length > 0) {
-		const proxyUrl = proxies[(attempt - 1) % proxies.length];
-		console.log(`[followers][${appid}] attempt ${attempt} via proxy ${proxyUrl.split('@')[1]}`);
-		res = await proxyFetch(url, { headers, dispatcher: new ProxyAgent(proxyUrl) });
-	} else {
-		res = await fetch(url, { headers });
+	try {
+		if (attempt > 0 && proxies.length > 0) {
+			const proxyUrl = proxies[(attempt - 1) % proxies.length];
+			console.log(`[followers][${appid}] attempt ${attempt} via proxy ${proxyUrl.split('@')[1]}`);
+			res = await proxyFetch(url, { headers, dispatcher: new ProxyAgent(proxyUrl), signal: AbortSignal.timeout(30000) });
+		} else {
+			res = await fetch(url, { headers, signal: AbortSignal.timeout(30000) });
+		}
+	} catch (e) {
+		// network/proxy failure (e.g. proxy tunnel 500, timeout) — treat like 429 and move on
+		const reason = e.cause?.cause?.message ?? e.cause?.message ?? e.message;
+		return retryFollowers(appid, attempt, proxies, `fetch error: ${reason}`);
 	}
 
 	if (res.status === 429) {
-		if (proxies.length > 0) {
-			// rotate to next proxy immediately, no wait needed
-			const nextProxy = attempt < proxies.length
-				? proxies[attempt % proxies.length]
-				: null;
-			if (nextProxy) {
-				console.warn(`[followers][${appid}] 429, rotating proxy (attempt ${attempt + 1})`);
-				return fetchSteamFollowers(appid, attempt + 1);
-			}
-		}
-		// no proxy available (or exhausted) — progressive backoff
-		const delay = FOLLOWER_BACKOFF_DELAYS[attempt - proxies.length] ?? null;
-		if (delay == null) {
-			console.error(`[followers][${appid}] 429, giving up`);
-			return null;
-		}
-		console.warn(`[followers][${appid}] 429, waiting ${delay / 1000}s (attempt ${attempt + 1})`);
-		await new Promise(r => setTimeout(r, delay));
-		return fetchSteamFollowers(appid, attempt + 1);
+		return retryFollowers(appid, attempt, proxies, '429');
 	}
 	if (!res.ok) {
 		console.error(`[followers][${appid}] HTTP ${res.status}`);
 		return null;
 	}
-	const json = await res.json();
+	const json = await res.json().catch(() => null);
+	if (!json) {
+		console.error(`[followers][${appid}] invalid JSON response`);
+		return null;
+	}
 	if (json.success !== 1 || !json.html) {
 		console.error(`[followers][${appid}] success=${json.success} html=${json.html ? json.html.slice(0, 200) : '(empty)'}`);
 		return null;
