@@ -2,13 +2,18 @@ name: Steam Watch
 
 on:
   schedule:
-    - cron: "0 1 * * *"
+    - cron: "23 0 * * *"
   workflow_dispatch:
     inputs:
       channel_id:
         description: "Discord channel ID to report (leave empty for all)"
         required: false
         default: ""
+
+# Shares Steam community follower lookups (and Webshare proxies) with the other workflow; never run both at once.
+concurrency:
+  group: steamcommunity-followers
+  cancel-in-progress: false
 
 jobs:
   run:

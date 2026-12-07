@@ -2,10 +2,8 @@ const CF_API_TOKEN = process.env.CF_API_TOKEN;
 const CF_ACCOUNT_ID = process.env.CF_ACCOUNT_ID;
 const CF_D1_DATABASE_ID = process.env.CF_D1_DATABASE_ID;
 const DISCORD_TOKEN = process.env.DISCORD_TOKEN;
-const WEBSHARE_API_KEY = process.env.WEBSHARE_API_KEY;
 
-const { ProxyAgent, fetch: proxyFetch } = require('undici');
-const { getHttpProxies, sanitizeMdLinkText } = require('./proxy-lib');
+const { sanitizeMdLinkText } = require('./proxy-lib');
 
 const D1_URL = `https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT_ID}/d1/database/${CF_D1_DATABASE_ID}/query`;
 
@@ -63,116 +61,90 @@ function generateSessionId() {
 	return Array.from(bytes).map(b => b.toString(16).padStart(2, '0')).join('');
 }
 
-const FOLLOWER_BACKOFF_DELAYS = [15000, 30000, 60000];
+// Steam community rate-limits per IP: from GitHub Actions roughly the first ~20 requests succeed,
+// then everything 429s for a while. The Webshare proxies are 429'd too (Dec 2026), so they are not used here.
+// Each source returns { count } on success, { rateLimited: true } on 429/network error, or null on a hard failure.
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+const FOLLOWER_COOLDOWNS = [60000, 90000, 120000];
 
-async function retryFollowers(appid, attempt, proxies, reason) {
-	if (proxies.length > 0 && attempt < proxies.length) {
-		// rotate to next proxy immediately, no wait needed
-		console.warn(`[followers][${appid}] ${reason}, rotating proxy (attempt ${attempt + 1})`);
-		return fetchSteamFollowers(appid, attempt + 1);
-	}
-	// no proxy available (or exhausted) — progressive backoff
-	const delay = FOLLOWER_BACKOFF_DELAYS[attempt - proxies.length] ?? null;
-	if (delay == null) {
-		console.error(`[followers][${appid}] ${reason}, giving up`);
-		return null;
-	}
-	console.warn(`[followers][${appid}] ${reason}, waiting ${delay / 1000}s (attempt ${attempt + 1})`);
-	await new Promise(r => setTimeout(r, delay));
-	return fetchSteamFollowers(appid, attempt + 1);
-}
-
-// Primary source: the app's community group XML. Separate endpoint from SearchCommunityAjax,
-// which started 429-ing every request from GitHub Actions and the Webshare proxies (Dec 2026).
-async function fetchFollowersXml(appid) {
-	const url = `https://steamcommunity.com/games/${appid}/memberslistxml/?xml=1`;
-	const headers = { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36' };
-	const proxies = await getHttpProxies({ webshareApiKey: WEBSHARE_API_KEY });
-	// direct first, then up to 3 proxies
-	const routes = [null, ...proxies.slice(0, 3)];
-	for (const proxyUrl of routes) {
-		const via = proxyUrl ? `proxy ${proxyUrl.split('@')[1]}` : 'direct';
-		try {
-			const res = proxyUrl
-				? await proxyFetch(url, { headers, dispatcher: new ProxyAgent(proxyUrl), signal: AbortSignal.timeout(30000) })
-				: await fetch(url, { headers, signal: AbortSignal.timeout(30000) });
-			if (!res.ok) {
-				console.warn(`[followers-xml][${appid}] HTTP ${res.status} (${via})`);
-				continue;
-			}
-			const text = await res.text();
-			const match = text.match(/<groupDetails>[\s\S]*?<memberCount>(\d+)<\/memberCount>/);
-			if (!match) {
-				console.warn(`[followers-xml][${appid}] no memberCount (${via}) — snippet: ${text.slice(0, 200)}`);
-				continue;
-			}
-			return parseInt(match[1], 10);
-		} catch (e) {
-			const reason = e.cause?.cause?.message ?? e.cause?.message ?? e.message;
-			console.warn(`[followers-xml][${appid}] fetch error: ${reason} (${via})`);
-		}
-	}
-	return null;
-}
-
-async function fetchSteamFollowersWithFallback(appid) {
-	const xml = await fetchFollowersXml(appid);
-	if (xml != null) return xml;
-	console.warn(`[followers][${appid}] XML source failed, falling back to community search`);
-	return fetchSteamFollowers(appid);
-}
-
-async function fetchSteamFollowers(appid, attempt = 0) {
+async function followersFromSearch(appid) {
 	const sessionid = generateSessionId();
 	const url = `https://steamcommunity.com/search/SearchCommunityAjax?text=${appid}&filter=groups&sessionid=${sessionid}&steamid_user=false`;
 	const headers = {
 		'Cookie': `sessionid=${sessionid}`,
-		'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+		'User-Agent': UA,
 		'Referer': 'https://steamcommunity.com/search/groups',
 	};
-
-	const proxies = await getHttpProxies({ webshareApiKey: WEBSHARE_API_KEY });
 	let res;
 	try {
-		if (attempt > 0 && proxies.length > 0) {
-			const proxyUrl = proxies[(attempt - 1) % proxies.length];
-			console.log(`[followers][${appid}] attempt ${attempt} via proxy ${proxyUrl.split('@')[1]}`);
-			res = await proxyFetch(url, { headers, dispatcher: new ProxyAgent(proxyUrl), signal: AbortSignal.timeout(30000) });
-		} else {
-			res = await fetch(url, { headers, signal: AbortSignal.timeout(30000) });
-		}
+		res = await fetch(url, { headers, signal: AbortSignal.timeout(30000) });
 	} catch (e) {
-		// network/proxy failure (e.g. proxy tunnel 500, timeout) — treat like 429 and move on
-		const reason = e.cause?.cause?.message ?? e.cause?.message ?? e.message;
-		return retryFollowers(appid, attempt, proxies, `fetch error: ${reason}`);
+		console.warn(`[followers-search][${appid}] fetch error: ${e.cause?.message ?? e.message}`);
+		return { rateLimited: true };
 	}
-
-	if (res.status === 429) {
-		return retryFollowers(appid, attempt, proxies, '429');
-	}
+	if (res.status === 429) return { rateLimited: true };
 	if (!res.ok) {
-		console.error(`[followers][${appid}] HTTP ${res.status}`);
+		console.error(`[followers-search][${appid}] HTTP ${res.status}`);
 		return null;
 	}
 	const json = await res.json().catch(() => null);
-	if (!json) {
-		console.error(`[followers][${appid}] invalid JSON response`);
-		return null;
-	}
-	if (json.success !== 1 || !json.html) {
-		console.error(`[followers][${appid}] success=${json.success} html=${json.html ? json.html.slice(0, 200) : '(empty)'}`);
+	if (!json || json.success !== 1 || !json.html) {
+		console.error(`[followers-search][${appid}] bad response: ${json ? `success=${json.success}` : 'invalid JSON'}`);
 		return null;
 	}
 	if (!json.html.includes(`/app/${appid}`)) {
-		console.error(`[followers][${appid}] /app/${appid} not found — first 300 chars: ${json.html.slice(0, 300)}`);
+		console.error(`[followers-search][${appid}] /app/${appid} not found — first 300 chars: ${json.html.slice(0, 300)}`);
 		return null;
 	}
 	const match = json.html.match(/<span[^>]*>([\d,]+)<\/span>\s*members in this group/);
 	if (!match) {
-		console.error(`[followers][${appid}] regex no match — snippet: ${json.html.slice(0, 300)}`);
+		console.error(`[followers-search][${appid}] regex no match — snippet: ${json.html.slice(0, 300)}`);
 		return null;
 	}
-	return parseInt(match[1].replace(/,/g, ''), 10);
+	return { count: parseInt(match[1].replace(/,/g, ''), 10) };
+}
+
+async function followersFromXml(appid) {
+	let res;
+	try {
+		res = await fetch(`https://steamcommunity.com/games/${appid}/memberslistxml/?xml=1`, {
+			headers: { 'User-Agent': UA },
+			signal: AbortSignal.timeout(30000),
+		});
+	} catch (e) {
+		console.warn(`[followers-xml][${appid}] fetch error: ${e.cause?.message ?? e.message}`);
+		return { rateLimited: true };
+	}
+	if (res.status === 429) return { rateLimited: true };
+	if (!res.ok) {
+		console.error(`[followers-xml][${appid}] HTTP ${res.status}`);
+		return null;
+	}
+	const text = await res.text();
+	const match = text.match(/<groupDetails>[\s\S]*?<memberCount>(\d+)<\/memberCount>/);
+	if (!match) {
+		console.error(`[followers-xml][${appid}] no memberCount — snippet: ${text.slice(0, 200)}`);
+		return null;
+	}
+	return { count: parseInt(match[1], 10) };
+}
+
+async function fetchSteamFollowers(appid) {
+	for (let round = 0; ; round++) {
+		let allRateLimited = true;
+		for (const source of [followersFromSearch, followersFromXml]) {
+			const r = await source(appid);
+			if (r?.count != null) return r.count;
+			if (!r?.rateLimited) allRateLimited = false;
+		}
+		const delay = FOLLOWER_COOLDOWNS[round];
+		if (!allRateLimited || delay == null) {
+			console.error(`[followers][${appid}] giving up (${allRateLimited ? 'still rate limited' : 'hard failure'})`);
+			return null;
+		}
+		console.warn(`[followers][${appid}] rate limited on both sources, cooling down ${delay / 1000}s`);
+		await new Promise(r => setTimeout(r, delay));
+	}
 }
 
 async function fetchWishlistRanks() {
@@ -305,7 +277,7 @@ async function runDailyReport(filterChannelId = '') {
 		if (comingSoon) {
 			if (!firstFollower) await new Promise(r => setTimeout(r, 3000));
 			firstFollower = false;
-			followerMap.set(appid, await fetchSteamFollowersWithFallback(appid));
+			followerMap.set(appid, await fetchSteamFollowers(appid));
 		} else {
 			followerMap.set(appid, null);
 		}

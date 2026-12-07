@@ -2,7 +2,7 @@ name: Steam Homepage Screenshot
 
 on:
   schedule:
-    - cron: "0 1,13,18 * * *"
+    - cron: "37 5,17 * * *"
   workflow_dispatch:
     inputs:
       channel_ids:
@@ -24,6 +24,12 @@ on:
         required: false
         type: boolean
         default: false
+
+# Shares Steam community follower lookups (and Webshare proxies) with the other workflow; never run both at once.
+concurrency:
+  group: steamcommunity-followers
+  cancel-in-progress: false
+
 jobs:
   screenshot:
     runs-on: ubuntu-latest
