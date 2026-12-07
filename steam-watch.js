@@ -82,6 +82,46 @@ async function retryFollowers(appid, attempt, proxies, reason) {
 	return fetchSteamFollowers(appid, attempt + 1);
 }
 
+// Primary source: the app's community group XML. Separate endpoint from SearchCommunityAjax,
+// which started 429-ing every request from GitHub Actions and the Webshare proxies (Dec 2026).
+async function fetchFollowersXml(appid) {
+	const url = `https://steamcommunity.com/games/${appid}/memberslistxml/?xml=1`;
+	const headers = { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36' };
+	const proxies = await getHttpProxies({ webshareApiKey: WEBSHARE_API_KEY });
+	// direct first, then up to 3 proxies
+	const routes = [null, ...proxies.slice(0, 3)];
+	for (const proxyUrl of routes) {
+		const via = proxyUrl ? `proxy ${proxyUrl.split('@')[1]}` : 'direct';
+		try {
+			const res = proxyUrl
+				? await proxyFetch(url, { headers, dispatcher: new ProxyAgent(proxyUrl), signal: AbortSignal.timeout(30000) })
+				: await fetch(url, { headers, signal: AbortSignal.timeout(30000) });
+			if (!res.ok) {
+				console.warn(`[followers-xml][${appid}] HTTP ${res.status} (${via})`);
+				continue;
+			}
+			const text = await res.text();
+			const match = text.match(/<groupDetails>[\s\S]*?<memberCount>(\d+)<\/memberCount>/);
+			if (!match) {
+				console.warn(`[followers-xml][${appid}] no memberCount (${via}) — snippet: ${text.slice(0, 200)}`);
+				continue;
+			}
+			return parseInt(match[1], 10);
+		} catch (e) {
+			const reason = e.cause?.cause?.message ?? e.cause?.message ?? e.message;
+			console.warn(`[followers-xml][${appid}] fetch error: ${reason} (${via})`);
+		}
+	}
+	return null;
+}
+
+async function fetchSteamFollowersWithFallback(appid) {
+	const xml = await fetchFollowersXml(appid);
+	if (xml != null) return xml;
+	console.warn(`[followers][${appid}] XML source failed, falling back to community search`);
+	return fetchSteamFollowers(appid);
+}
+
 async function fetchSteamFollowers(appid, attempt = 0) {
 	const sessionid = generateSessionId();
 	const url = `https://steamcommunity.com/search/SearchCommunityAjax?text=${appid}&filter=groups&sessionid=${sessionid}&steamid_user=false`;
@@ -265,7 +305,7 @@ async function runDailyReport(filterChannelId = '') {
 		if (comingSoon) {
 			if (!firstFollower) await new Promise(r => setTimeout(r, 3000));
 			firstFollower = false;
-			followerMap.set(appid, await fetchSteamFollowers(appid));
+			followerMap.set(appid, await fetchSteamFollowersWithFallback(appid));
 		} else {
 			followerMap.set(appid, null);
 		}
