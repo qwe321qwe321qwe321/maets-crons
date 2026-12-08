@@ -1,8 +1,7 @@
 name: Steam Watch
 
+# Scheduled by the maets worker's Cloudflare cron (09:00 Asia/Taipei); GitHub's own schedule ran hours late.
 on:
-  schedule:
-    - cron: "23 0 * * *"
   workflow_dispatch:
     inputs:
       channel_id:
