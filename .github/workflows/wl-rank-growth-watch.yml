@@ -1,8 +1,8 @@
 name: Steam WL Growth Rank Watch
 
+# Scheduled by the maets worker's Cloudflare cron (09:00 Asia/Taipei, an hour after the rank crawl);
+# GitHub's own schedule ran hours late, often before maets-rank-cron had crawled.
 on:
-  schedule:
-    - cron: "0 1 * * *"
   workflow_dispatch:
     inputs:
       channel_id:
